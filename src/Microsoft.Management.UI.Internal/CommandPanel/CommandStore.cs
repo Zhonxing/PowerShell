@@ -89,6 +89,59 @@ namespace Microsoft.Management.UI.Internal.CommandPanel
             return string.Join("\n", lines);
         }
 
+        internal static bool ReorderItem(
+            List<CommandItem> allCommands,
+            IReadOnlyList<CommandItem> visibleCommands,
+            int fromVisibleIndex,
+            int toVisibleInsertIndex)
+        {
+            if (visibleCommands.Count < 2
+                || fromVisibleIndex < 0
+                || fromVisibleIndex >= visibleCommands.Count
+                || toVisibleInsertIndex < 0
+                || toVisibleInsertIndex > visibleCommands.Count
+                || toVisibleInsertIndex == fromVisibleIndex
+                || toVisibleInsertIndex == fromVisibleIndex + 1)
+            {
+                return false;
+            }
+
+            CommandItem dragged = visibleCommands[fromVisibleIndex];
+            if (!allCommands.Remove(dragged))
+            {
+                return false;
+            }
+
+            if (toVisibleInsertIndex < visibleCommands.Count)
+            {
+                CommandItem anchor = visibleCommands[toVisibleInsertIndex];
+                int anchorIndex = allCommands.IndexOf(anchor);
+                if (anchorIndex < 0)
+                {
+                    allCommands.Add(dragged);
+                }
+                else
+                {
+                    allCommands.Insert(anchorIndex, dragged);
+                }
+            }
+            else
+            {
+                CommandItem lastVisible = visibleCommands[visibleCommands.Count - 1];
+                int lastIndex = allCommands.IndexOf(lastVisible);
+                if (lastIndex < 0)
+                {
+                    allCommands.Add(dragged);
+                }
+                else
+                {
+                    allCommands.Insert(lastIndex + 1, dragged);
+                }
+            }
+
+            return true;
+        }
+
         internal static CommandConfig LoadOrCreate()
         {
             string path = GetConfigPath();

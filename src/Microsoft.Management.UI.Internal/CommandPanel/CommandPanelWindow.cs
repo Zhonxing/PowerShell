@@ -13,6 +13,8 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
 using System.Windows.Shell;
 using System.Windows.Threading;
 
@@ -36,9 +38,17 @@ namespace Microsoft.Management.UI.Internal.CommandPanel
         private static readonly FontFamily UiFont = new FontFamily("Microsoft YaHei UI, Segoe UI");
         private static readonly FontFamily MonoFont = new FontFamily("Cascadia Mono, Consolas, Courier New");
 
+        private const int LongPressMilliseconds = 1000;
+        private const double PressMoveCancelThreshold = 10.0;
+        private const double AutoScrollEdgeMargin = 28.0;
+        private const double AutoScrollStep = 10.0;
+        private const string DefaultStatusText = "单击填入 · 长按1秒拖动排序 · ▶ 执行";
+
         private readonly CommandConfig _config;
         private readonly DispatcherTimer _syncTimer;
         private readonly DispatcherTimer _statusTimer;
+        private readonly DispatcherTimer _longPressTimer;
+        private readonly DispatcherTimer _dragAutoScrollTimer;
 
         private nint _targetHwnd;
         private nint _panelHwnd;
@@ -53,6 +63,11 @@ namespace Microsoft.Management.UI.Internal.CommandPanel
         private readonly TextBox _searchBox;
         private readonly WrapPanel _categoryPanel;
         private readonly StackPanel _listPanel;
+        private readonly ScrollViewer _listScroller;
+        private readonly Grid _listContainerGrid;
+        private readonly Canvas _dragOverlayCanvas;
+        private readonly List<CommandItem> _visibleItems = new List<CommandItem>();
+        private readonly List<Border> _cardElements = new List<Border>();
         private readonly Border _editorDrawer;
         private readonly TextBlock _editorTitle;
         private readonly TextBox _nameInput;
@@ -62,6 +77,18 @@ namespace Microsoft.Management.UI.Internal.CommandPanel
         private readonly Button _dockButton;
         private readonly TextBlock _targetLabel;
         private readonly TextBlock _statusLabel;
+
+        private CommandItem? _pressedItem;
+        private Border? _pressedCard;
+        private int _pressedVisibleIndex = -1;
+        private Point _pressOriginInContainer;
+        private bool _isDragging;
+        private bool _suppressNextCardClick;
+        private int _currentInsertIndex = -1;
+        private double _dragGrabOffsetY;
+        private double _dragCardLeft;
+        private Border? _dragGhost;
+        private Border? _insertIndicator;
 
         internal CommandPanelWindow(nint initialTargetHwnd)
         {
@@ -241,16 +268,31 @@ namespace Microsoft.Management.UI.Internal.CommandPanel
             Grid.SetRow(_editorDrawer, 2);
             rootGrid.Children.Add(_editorDrawer);
 
-            // 4. Command List
+            // 4. Command List + Drag Overlay
             _listPanel = new StackPanel { Margin = new Thickness(10, 4, 10, 8) };
-            var scroller = new ScrollViewer
+            _listScroller = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
                 Content = _listPanel,
             };
-            Grid.SetRow(scroller, 3);
-            rootGrid.Children.Add(scroller);
+            _dragOverlayCanvas = new Canvas
+            {
+                IsHitTestVisible = false,
+                ClipToBounds = true,
+            };
+            _listContainerGrid = new Grid();
+            _listContainerGrid.Children.Add(_listScroller);
+            _listContainerGrid.Children.Add(_dragOverlayCanvas);
+            _listContainerGrid.LostMouseCapture += (_, _) =>
+            {
+                if (_isDragging)
+                {
+                    CancelDrag(showCancelledStatus: false);
+                }
+            };
+            Grid.SetRow(_listContainerGrid, 3);
+            rootGrid.Children.Add(_listContainerGrid);
 
             // 5. Footer
             var footerBorder = new Border
@@ -267,7 +309,7 @@ namespace Microsoft.Management.UI.Internal.CommandPanel
 
             _statusLabel = new TextBlock
             {
-                Text = "单击填入 · ▶ 直接执行",
+                Text = DefaultStatusText,
                 FontSize = 11,
                 Foreground = TextMutedBrush,
                 VerticalAlignment = VerticalAlignment.Center,
@@ -293,9 +335,23 @@ namespace Microsoft.Management.UI.Internal.CommandPanel
             _statusTimer.Tick += (_, _) =>
             {
                 _statusTimer.Stop();
-                _statusLabel.Text = "单击填入 · ▶ 直接执行";
-                _statusLabel.Foreground = TextMutedBrush;
+                if (!_isDragging)
+                {
+                    _statusLabel.Text = DefaultStatusText;
+                    _statusLabel.Foreground = TextMutedBrush;
+                }
             };
+
+            _longPressTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(LongPressMilliseconds) };
+            _longPressTimer.Tick += LongPressTimer_Tick;
+
+            _dragAutoScrollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(30) };
+            _dragAutoScrollTimer.Tick += DragAutoScrollTimer_Tick;
+
+            PreviewMouseMove += Window_PreviewMouseMove;
+            PreviewMouseLeftButtonUp += Window_PreviewMouseLeftButtonUp;
+            PreviewMouseRightButtonDown += Window_PreviewMouseRightButtonDown;
+            PreviewKeyDown += Window_PreviewKeyDown;
 
             _syncTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
             _syncTimer.Tick += (_, _) => SyncWithTerminal();
@@ -320,6 +376,8 @@ namespace Microsoft.Management.UI.Internal.CommandPanel
             {
                 _syncTimer.Stop();
                 _statusTimer.Stop();
+                _longPressTimer.Stop();
+                _dragAutoScrollTimer.Stop();
                 try
                 {
                     CommandStore.Save(_config);
@@ -561,7 +619,18 @@ namespace Microsoft.Management.UI.Internal.CommandPanel
 
         private void RefreshCommandList()
         {
+            if (_isDragging)
+            {
+                CancelDrag(showCancelledStatus: false);
+            }
+            else
+            {
+                ClearPendingPress();
+            }
+
             _listPanel.Children.Clear();
+            _visibleItems.Clear();
+            _cardElements.Clear();
             string query = (_searchBox.Text ?? string.Empty).Trim();
 
             IEnumerable<CommandItem> filtered = _config.Commands;
@@ -595,13 +664,17 @@ namespace Microsoft.Management.UI.Internal.CommandPanel
                 return;
             }
 
-            foreach (CommandItem item in items)
+            for (int i = 0; i < items.Count; i++)
             {
-                _listPanel.Children.Add(CreateCommandCard(item));
+                CommandItem item = items[i];
+                Border card = CreateCommandCard(item, i);
+                _visibleItems.Add(item);
+                _cardElements.Add(card);
+                _listPanel.Children.Add(card);
             }
         }
 
-        private UIElement CreateCommandCard(CommandItem item)
+        private Border CreateCommandCard(CommandItem item, int visibleIndex)
         {
             var card = new Border
             {
@@ -614,8 +687,20 @@ namespace Microsoft.Management.UI.Internal.CommandPanel
                 Cursor = Cursors.Hand,
             };
 
-            card.MouseEnter += (_, _) => card.Background = CardHoverBrush;
-            card.MouseLeave += (_, _) => card.Background = CardBrush;
+            card.MouseEnter += (_, _) =>
+            {
+                if (!_isDragging)
+                {
+                    card.Background = CardHoverBrush;
+                }
+            };
+            card.MouseLeave += (_, _) =>
+            {
+                if (!_isDragging)
+                {
+                    card.Background = CardBrush;
+                }
+            };
 
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -683,13 +768,40 @@ namespace Microsoft.Management.UI.Internal.CommandPanel
                 ToolTip = tooltipText,
             });
 
-            card.MouseLeftButtonUp += async (_, e) =>
+            card.PreviewMouseLeftButtonDown += (_, e) =>
             {
-                if (e.OriginalSource is DependencyObject dep && IsInsideButton(dep))
+                if (_isDragging || (e.OriginalSource is DependencyObject dep && IsInsideButton(dep)))
                 {
                     return;
                 }
 
+                _pressedItem = item;
+                _pressedCard = card;
+                _pressedVisibleIndex = visibleIndex;
+                _pressOriginInContainer = e.GetPosition(_listContainerGrid);
+                _suppressNextCardClick = false;
+                _longPressTimer.Stop();
+                _longPressTimer.Start();
+            };
+
+            card.MouseLeftButtonUp += async (_, e) =>
+            {
+                _longPressTimer.Stop();
+
+                if (e.OriginalSource is DependencyObject dep && IsInsideButton(dep))
+                {
+                    ClearPendingPress();
+                    return;
+                }
+
+                if (_isDragging || _suppressNextCardClick)
+                {
+                    _suppressNextCardClick = false;
+                    ClearPendingPress();
+                    return;
+                }
+
+                ClearPendingPress();
                 await TriggerInjectAsync(item.Command, execute: false);
             };
 
@@ -737,6 +849,355 @@ namespace Microsoft.Management.UI.Internal.CommandPanel
 
             card.Child = grid;
             return card;
+        }
+
+        private void ClearPendingPress()
+        {
+            _longPressTimer.Stop();
+            _pressedItem = null;
+            _pressedCard = null;
+            _pressedVisibleIndex = -1;
+        }
+
+        private void LongPressTimer_Tick(object? sender, EventArgs e)
+        {
+            _longPressTimer.Stop();
+
+            if (_isDragging
+                || Mouse.LeftButton != MouseButtonState.Pressed
+                || _pressedCard is null
+                || _pressedItem is null
+                || _pressedVisibleIndex < 0
+                || _pressedVisibleIndex >= _cardElements.Count)
+            {
+                ClearPendingPress();
+                return;
+            }
+
+            if (!string.IsNullOrEmpty((_searchBox.Text ?? string.Empty).Trim()))
+            {
+                _suppressNextCardClick = true;
+                ClearPendingPress();
+                ShowStatus("搜索状态下暂不支持拖动排序", TextMutedBrush);
+                return;
+            }
+
+            if (_visibleItems.Count < 2)
+            {
+                _suppressNextCardClick = true;
+                ClearPendingPress();
+                return;
+            }
+
+            BeginDrag();
+        }
+
+        private void BeginDrag()
+        {
+            if (_pressedCard is null || _pressedItem is null)
+            {
+                return;
+            }
+
+            _isDragging = true;
+            _suppressNextCardClick = true;
+            _currentInsertIndex = _pressedVisibleIndex;
+
+            Point cardTopLeft = _pressedCard.TranslatePoint(new Point(0, 0), _listContainerGrid);
+            Point mousePos = Mouse.GetPosition(_listContainerGrid);
+            _dragGrabOffsetY = mousePos.Y - cardTopLeft.Y;
+            _dragCardLeft = cardTopLeft.X;
+
+            double cardWidth = Math.Max(1, _pressedCard.ActualWidth);
+            double cardHeight = Math.Max(1, _pressedCard.ActualHeight);
+            _dragGhost = CreateDragGhost(_pressedCard, cardWidth, cardHeight);
+
+            _pressedCard.Opacity = 0.30;
+            _pressedCard.BorderBrush = AccentBrush;
+
+            _insertIndicator = new Border
+            {
+                Height = 3,
+                Width = cardWidth,
+                CornerRadius = new CornerRadius(1.5),
+                Background = AccentHoverBrush,
+                Visibility = Visibility.Collapsed,
+                IsHitTestVisible = false,
+            };
+
+            _dragOverlayCanvas.Children.Clear();
+            _dragOverlayCanvas.Children.Add(_insertIndicator);
+            _dragOverlayCanvas.Children.Add(_dragGhost);
+
+            Canvas.SetLeft(_dragGhost, _dragCardLeft);
+            Canvas.SetLeft(_insertIndicator, _dragCardLeft);
+
+            _listContainerGrid.Cursor = Cursors.SizeAll;
+            Mouse.Capture(_listContainerGrid);
+            _dragAutoScrollTimer.Start();
+
+            _statusTimer.Stop();
+            _statusLabel.Text = "拖动调整顺序 · 松开保存 · Esc 取消";
+            _statusLabel.Foreground = AccentHoverBrush;
+
+            UpdateDragPosition(mousePos);
+        }
+
+        private Border CreateDragGhost(Border sourceCard, double cardWidth, double cardHeight)
+        {
+            DpiScale dpi = VisualTreeHelper.GetDpi(this);
+            double scaleX = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
+            double scaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+            int pixelWidth = Math.Max(1, (int)Math.Ceiling(cardWidth * scaleX));
+            int pixelHeight = Math.Max(1, (int)Math.Ceiling(cardHeight * scaleY));
+
+            var bitmap = new RenderTargetBitmap(
+                pixelWidth,
+                pixelHeight,
+                96.0 * scaleX,
+                96.0 * scaleY,
+                PixelFormats.Pbgra32);
+
+            var drawingVisual = new DrawingVisual();
+            using (DrawingContext dc = drawingVisual.RenderOpen())
+            {
+                var brush = new VisualBrush(sourceCard) { Stretch = Stretch.None };
+                dc.DrawRectangle(brush, null, new Rect(0, 0, cardWidth, cardHeight));
+            }
+
+            bitmap.Render(drawingVisual);
+
+            return new Border
+            {
+                Width = cardWidth,
+                Height = cardHeight,
+                CornerRadius = new CornerRadius(9),
+                BorderBrush = AccentHoverBrush,
+                BorderThickness = new Thickness(1.5),
+                Opacity = 0.92,
+                IsHitTestVisible = false,
+                Effect = new DropShadowEffect
+                {
+                    BlurRadius = 14,
+                    ShadowDepth = 4,
+                    Opacity = 0.45,
+                    Color = Colors.Black,
+                },
+                Child = new Image
+                {
+                    Source = bitmap,
+                    Width = cardWidth,
+                    Height = cardHeight,
+                    Stretch = Stretch.Fill,
+                },
+            };
+        }
+
+        private void UpdateDragPosition(Point mouseInContainer)
+        {
+            if (!_isDragging || _dragGhost is null || _insertIndicator is null || _cardElements.Count == 0)
+            {
+                return;
+            }
+
+            double ghostTop = mouseInContainer.Y - _dragGrabOffsetY;
+            double minTop = -12;
+            double maxTop = Math.Max(minTop, _listContainerGrid.ActualHeight - _dragGhost.Height + 12);
+            ghostTop = Math.Max(minTop, Math.Min(maxTop, ghostTop));
+            Canvas.SetTop(_dragGhost, ghostTop);
+
+            int insertIndex = _cardElements.Count;
+            for (int i = 0; i < _cardElements.Count; i++)
+            {
+                Border card = _cardElements[i];
+                Point topLeft = card.TranslatePoint(new Point(0, 0), _listContainerGrid);
+                double midY = topLeft.Y + (card.ActualHeight / 2.0);
+                if (mouseInContainer.Y < midY)
+                {
+                    insertIndex = i;
+                    break;
+                }
+            }
+
+            _currentInsertIndex = insertIndex;
+
+            if (insertIndex == _pressedVisibleIndex || insertIndex == _pressedVisibleIndex + 1)
+            {
+                _insertIndicator.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            double indicatorY;
+            if (insertIndex == 0)
+            {
+                Point firstTop = _cardElements[0].TranslatePoint(new Point(0, 0), _listContainerGrid);
+                indicatorY = firstTop.Y - 3.0;
+            }
+            else if (insertIndex >= _cardElements.Count)
+            {
+                Border lastCard = _cardElements[_cardElements.Count - 1];
+                Point lastTop = lastCard.TranslatePoint(new Point(0, 0), _listContainerGrid);
+                indicatorY = lastTop.Y + lastCard.ActualHeight + 2.0;
+            }
+            else
+            {
+                Border prevCard = _cardElements[insertIndex - 1];
+                Border nextCard = _cardElements[insertIndex];
+                Point prevTop = prevCard.TranslatePoint(new Point(0, 0), _listContainerGrid);
+                Point nextTop = nextCard.TranslatePoint(new Point(0, 0), _listContainerGrid);
+                double prevBottom = prevTop.Y + prevCard.ActualHeight;
+                indicatorY = ((prevBottom + nextTop.Y) / 2.0) - 1.5;
+            }
+
+            Canvas.SetTop(_insertIndicator, indicatorY);
+            _insertIndicator.Visibility = Visibility.Visible;
+        }
+
+        private void DragAutoScrollTimer_Tick(object? sender, EventArgs e)
+        {
+            if (!_isDragging)
+            {
+                _dragAutoScrollTimer.Stop();
+                return;
+            }
+
+            Point mousePos = Mouse.GetPosition(_listContainerGrid);
+            double height = _listContainerGrid.ActualHeight;
+            if (mousePos.Y < AutoScrollEdgeMargin && _listScroller.VerticalOffset > 0)
+            {
+                _listScroller.ScrollToVerticalOffset(Math.Max(0, _listScroller.VerticalOffset - AutoScrollStep));
+                UpdateDragPosition(mousePos);
+            }
+            else if (mousePos.Y > height - AutoScrollEdgeMargin && _listScroller.VerticalOffset < _listScroller.ScrollableHeight)
+            {
+                _listScroller.ScrollToVerticalOffset(Math.Min(_listScroller.ScrollableHeight, _listScroller.VerticalOffset + AutoScrollStep));
+                UpdateDragPosition(mousePos);
+            }
+        }
+
+        private void CompleteDrag()
+        {
+            int fromIndex = _pressedVisibleIndex;
+            int toInsertIndex = _currentInsertIndex;
+
+            CleanupDragVisuals();
+            _suppressNextCardClick = false;
+
+            bool moved = CommandStore.ReorderItem(_config.Commands, _visibleItems, fromIndex, toInsertIndex);
+            if (moved)
+            {
+                CommandStore.Save(_config);
+                RefreshCommandList();
+                ShowStatus("已调整指令顺序", RunGreenBrush);
+            }
+            else
+            {
+                _statusLabel.Text = DefaultStatusText;
+                _statusLabel.Foreground = TextMutedBrush;
+            }
+        }
+
+        private void CancelDrag(bool showCancelledStatus)
+        {
+            CleanupDragVisuals();
+
+            if (showCancelledStatus)
+            {
+                ShowStatus("已取消排序", TextMutedBrush);
+            }
+            else
+            {
+                _statusLabel.Text = DefaultStatusText;
+                _statusLabel.Foreground = TextMutedBrush;
+            }
+        }
+
+        private void CleanupDragVisuals()
+        {
+            _isDragging = false;
+            _dragAutoScrollTimer.Stop();
+            _dragOverlayCanvas.Children.Clear();
+            _dragGhost = null;
+            _insertIndicator = null;
+            _currentInsertIndex = -1;
+
+            if (_pressedCard is not null)
+            {
+                _pressedCard.Opacity = 1.0;
+                _pressedCard.BorderBrush = BorderDarkBrush;
+                _pressedCard.Background = CardBrush;
+            }
+
+            _listContainerGrid.Cursor = null;
+            if (Mouse.Captured == _listContainerGrid)
+            {
+                Mouse.Capture(null);
+            }
+
+            ClearPendingPress();
+        }
+
+        private void Window_PreviewMouseMove(object sender, MouseEventArgs e)
+        {
+            if (_isDragging)
+            {
+                if (e.LeftButton != MouseButtonState.Pressed)
+                {
+                    CompleteDrag();
+                    return;
+                }
+
+                UpdateDragPosition(e.GetPosition(_listContainerGrid));
+                return;
+            }
+
+            if (_longPressTimer.IsEnabled)
+            {
+                if (e.LeftButton != MouseButtonState.Pressed)
+                {
+                    ClearPendingPress();
+                    return;
+                }
+
+                Point current = e.GetPosition(_listContainerGrid);
+                if ((current - _pressOriginInContainer).Length > PressMoveCancelThreshold)
+                {
+                    ClearPendingPress();
+                }
+            }
+        }
+
+        private void Window_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (_isDragging)
+            {
+                e.Handled = true;
+                CompleteDrag();
+                return;
+            }
+
+            _longPressTimer.Stop();
+        }
+
+        private void Window_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (_isDragging)
+            {
+                e.Handled = true;
+                CancelDrag(showCancelledStatus: true);
+                return;
+            }
+
+            ClearPendingPress();
+        }
+
+        private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Escape && _isDragging)
+            {
+                e.Handled = true;
+                CancelDrag(showCancelledStatus: true);
+            }
         }
 
         private async System.Threading.Tasks.Task TriggerInjectAsync(string command, bool execute)
